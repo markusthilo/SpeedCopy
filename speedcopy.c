@@ -44,7 +44,7 @@
 #include <winioctl.h>
 #include <shellapi.h>
 
-const wchar_t SPEEDCOPY_VERSION[] = L"0.2.0-2026-11-11";
+const wchar_t SPEEDCOPY_VERSION[] = L"1.0.0-2026-12-02";
 #define VERSION SPEEDCOPY_VERSION
 #include <io.h>
 #include <fcntl.h>
@@ -80,6 +80,7 @@ static CRITICAL_SECTION g_out_lock;
 static volatile LONG g_out_lock_ready;
 static volatile LONG g_warn;
 static volatile LONG g_walk_err;
+static volatile LONG g_read_fail;
 static volatile LONG g_no_unbuffered;
 static volatile LONG g_phase;
 static volatile LONG g_progress_drawn;
@@ -565,6 +566,47 @@ static DWORD get_attrs(LPCWSTR path)
 		LocalFree(owned);
 	SetLastError(e);
 	return a;
+}
+
+static DWORD get_attrs_retry(LPCWSTR path)
+{
+	DWORD a, attempt;
+
+	for (attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
+		a = get_attrs(path);
+		if (a != INVALID_FILE_ATTRIBUTES)
+			return a;
+		if (attempt + 1 < IO_ATTEMPTS)
+			Sleep(20u * (attempt + 1));
+	}
+	return INVALID_FILE_ATTRIBUTES;
+}
+
+/* Same open file on two paths (hard link, junction alias, mapped drive). */
+static int same_open_file(LPCWSTR a, LPCWSTR b)
+{
+	HANDLE ha, hb;
+	BY_HANDLE_FILE_INFORMATION ia, ib;
+	int same = 0;
+
+	ha = open_file(a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+	if (ha == INVALID_HANDLE_VALUE)
+		return 0;
+	hb = open_file(b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+	if (hb == INVALID_HANDLE_VALUE) {
+		CloseHandle(ha);
+		return 0;
+	}
+	if (GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib)) {
+		same = ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber
+			&& ia.nFileIndexHigh == ib.nFileIndexHigh
+			&& ia.nFileIndexLow == ib.nFileIndexLow;
+	}
+	CloseHandle(ha);
+	CloseHandle(hb);
+	return same;
 }
 
 static int file_size_of(LPCWSTR path, ULONGLONG *out)
@@ -1424,7 +1466,7 @@ static DWORD copy_sync_handle(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path,
 	}
 	CloseHandle(src);
 	CloseHandle(dst);
-	if (err)
+	if (err && !user_stopped())
 		shrink_file(dst_path, at);
 	return err;
 }
@@ -1469,6 +1511,9 @@ static DWORD copy_span_retry(LPCWSTR src_path, LPCWSTR dst_path, LPVOID buf[2], 
 		}
 		if (!err)
 			return 0;
+		/* Stop leaves the destination as it is. A real error shrinks to what was written. */
+		if (user_stopped())
+			return err;
 		shrink_file(dst_path, committed);
 		if (unsup) {
 			*fallback = 1;
@@ -1693,6 +1738,12 @@ static DWORD copy_auto(LPCWSTR src_path, LPCWSTR dst_path, LPVOID buf[2], DWORD 
 			set_err(oe, ERROR_INVALID_FUNCTION, src_path, L"Not a regular file");
 			return oe->code;
 		}
+	}
+	/* Never open the source for write. Refuse when destination is the same file. */
+	if (same_open_file(src_path, dst_path)) {
+		CloseHandle(src);
+		set_err(oe, ERROR_WRITE_PROTECT, src_path, L"Source");
+		return oe->code;
 	}
 	if (logical && (get_attrs(src_path) & FILE_ATTRIBUTE_SPARSE_FILE)) {
 		int did = 0;
@@ -2200,10 +2251,8 @@ static DWORD WINAPI copy_task(LPVOID param)
 			break;
 		/* Hashing and comparing happen on other tasks. This task only copies. */
 		err = copy_auto(j->src, j->dst, buf, xfer, NULL, &logical, &known, &oe);
-		if (user_stopped()) {
-			delete_path(j->dst);
+		if (user_stopped())
 			break;
-		}
 		j->copy_size = logical;
 		j->copy_size_valid = known;
 		j->copy_err = err;
@@ -2220,7 +2269,6 @@ static DWORD WINAPI copy_task(LPVOID param)
 			if (known)
 				InterlockedAdd64(&g_copy_progress, (LONG64)logical);
 		} else if (err) {
-			delete_path(j->dst);
 			sysmsg(err, msg, 512);
 			warn(L"could not copy \"%s\" to \"%s\" (%s: %s)",
 				j->src, j->dst, oe.what ? oe.what : L"Copy", msg);
@@ -2551,6 +2599,8 @@ static int create_planned_dirs(void)
 	int bad = 0;
 
 	for (d = g_dirs; d; d = d->next) {
+		if (user_stopped())
+			return bad;
 		if (make_dir(d->dst)) {
 			WCHAR msg[512];
 
@@ -2566,13 +2616,12 @@ static int create_planned_dirs(void)
 static void report_overwrites(void)
 {
 	if (g_overwrite > OVERWRITE_COUNT_LIMIT)
-		fwprintf(stderr, L">1000 files already exist and would be overwritten.\n");
+		fwprintf(stderr, L">1000 files already exist and would be overwritten. Use -f or --force to copy anyway.\n");
 	else if (g_overwrite == 1)
-		fwprintf(stderr, L"1 file already exists and would be overwritten.\n");
+		fwprintf(stderr, L"1 file already exists and would be overwritten. Use -f or --force to copy anyway.\n");
 	else
-		fwprintf(stderr, L"%llu files already exist and would be overwritten.\n",
+		fwprintf(stderr, L"%llu files already exist and would be overwritten. Use -f or --force to copy anyway.\n",
 			(unsigned long long)g_overwrite);
-	fwprintf(stderr, L"Use -f or --force to copy anyway.\n");
 	fflush(stderr);
 }
 
@@ -2585,12 +2634,21 @@ static DWORD WINAPI stop_watcher(LPVOID unused)
 	(void)unused;
 	if (in == NULL || in == INVALID_HANDLE_VALUE)
 		return 0;
-	if (ReadFile(in, buf, sizeof(buf), &n, NULL) && n > 0)
-		InterlockedExchange(&g_stop, 1);
+	/* The window writes "s\\n". Ignore other piped input. */
+	while (ReadFile(in, buf, sizeof(buf), &n, NULL) && n > 0) {
+		DWORD i;
+
+		for (i = 0; i < n; i++) {
+			if (buf[i] == 's' || buf[i] == 'S') {
+				InterlockedExchange(&g_stop, 1);
+				return 0;
+			}
+		}
+	}
 	return 0;
 }
 
-/* The window writes one byte to the pipe when Stop is pressed. */
+/* The window writes s when Stop is pressed. Ctrl+C sets the same flag. */
 static void start_stop_watcher(void)
 {
 	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
@@ -2603,6 +2661,15 @@ static void start_stop_watcher(void)
 	thread = CreateThread(NULL, 0, stop_watcher, NULL, 0, NULL);
 	if (thread)
 		CloseHandle(thread);
+}
+
+static BOOL WINAPI console_ctrl(DWORD type)
+{
+	if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+		InterlockedExchange(&g_stop, 1);
+		return TRUE;
+	}
+	return FALSE;
 }
 
 static void enqueue_catalog(struct job_queue *q)
@@ -2649,15 +2716,30 @@ static void add_tree(LPCWSTR src, LPCWSTR dst, struct job_queue *q)
 	int stopped = 0;
 
 	(void)q;
+	if (user_stopped())
+		return;
 	pattern = join_dir_file(src, L"*");
 	if (!pattern) {
 		warn(L"out of memory listing \"%s\"", src);
 		InterlockedIncrement(&g_walk_err);
 		return;
 	}
-	find = find_first(pattern, &fd);
+	err = 0;
+	{
+		int attempt;
+
+		for (attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
+			find = find_first(pattern, &fd);
+			if (find != INVALID_HANDLE_VALUE)
+				break;
+			err = GetLastError();
+			if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES)
+				break;
+			if (attempt + 1 < IO_ATTEMPTS)
+				Sleep(20u * (attempt + 1));
+		}
+	}
 	if (find == INVALID_HANDLE_VALUE) {
-		err = GetLastError();
 		LocalFree(pattern);
 		if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES)
 			return;
@@ -2665,9 +2747,10 @@ static void add_tree(LPCWSTR src, LPCWSTR dst, struct job_queue *q)
 			WCHAR msg[512];
 
 			sysmsg(err ? err : ERROR_ACCESS_DENIED, msg, 512);
-			caution(L"cannot read the folder \"%s\": %s", src, msg);
+			warn(L"cannot read the folder \"%s\": %s", src, msg);
 		}
 		InterlockedIncrement(&g_walk_err);
+		InterlockedIncrement(&g_read_fail);
 		return;
 	}
 
@@ -2675,7 +2758,7 @@ static void add_tree(LPCWSTR src, LPCWSTR dst, struct job_queue *q)
 		LPWSTR child_src = NULL;
 		LPWSTR child_dst = NULL;
 
-		if (g_scan_stop) {
+		if (user_stopped() || g_scan_stop || g_read_fail) {
 			stopped = 1;
 			break;
 		}
@@ -2736,8 +2819,9 @@ static void add_tree(LPCWSTR src, LPCWSTR dst, struct job_queue *q)
 			WCHAR msg[512];
 
 			sysmsg(err ? err : ERROR_ACCESS_DENIED, msg, 512);
-			caution(L"cannot read the folder \"%s\": %s", src, msg);
+			warn(L"cannot read the folder \"%s\": %s", src, msg);
 			InterlockedIncrement(&g_walk_err);
+			InterlockedIncrement(&g_read_fail);
 		}
 	}
 	FindClose(find);
@@ -2746,13 +2830,17 @@ static void add_tree(LPCWSTR src, LPCWSTR dst, struct job_queue *q)
 
 static void add_source(struct job_queue *q, LPCWSTR src, LPCWSTR dest)
 {
-	DWORD attr = get_attrs(src);
+	DWORD attr;
 	LPCWSTR name;
 	LPWSTR target = NULL;
 
+	if (user_stopped() || g_read_fail)
+		return;
+	attr = get_attrs_retry(src);
 	if (attr == INVALID_FILE_ATTRIBUTES) {
 		warn(L"source not found: \"%s\"", src);
 		InterlockedIncrement(&g_walk_err);
+		InterlockedIncrement(&g_read_fail);
 		return;
 	}
 	if (path_has_bad_name(src)) {
@@ -2906,7 +2994,7 @@ static int csv_row(struct job *j)
 		if (fprintf(g_csv, "\"") < 0)
 			return 1;
 	}
-	if (fprintf(g_csv, ", \"%s\"\n", j->ok ? "OK" : "MISSMATCH") < 0)
+	if (fprintf(g_csv, ", \"%s\"\n", j->ok ? "OK" : "MISMATCH") < 0)
 		return 1;
 	return 0;
 }
@@ -2918,7 +3006,7 @@ static void write_csv(void)
 	struct job *j;
 	const char *head;
 
-	if (!g_csv_path || g_csv_err)
+	if (!g_csv_path || g_csv_err || user_stopped())
 		return;
 	if (!open_csv())
 		return;
@@ -2934,6 +3022,8 @@ static void write_csv(void)
 		return;
 	}
 	for (j = g_all_head; j; j = j->allnext) {
+		if (user_stopped())
+			return;
 		if (j->omit)
 			continue;
 		if (csv_row(j)) {
@@ -3383,10 +3473,10 @@ static void help(void)
 		L"\n"
 		L"With no arguments, SpeedCopy opens a window.\n"
 		L"The command line never asks a question. It stops when the copy cannot start.\n"
-		L"Otherwise it runs until the end. A file or folder that cannot be read is\n"
-		L"reported, and the other files are still copied. A file that was only\n"
-		L"partly copied is deleted. The copy stops after more than 10000 files\n"
-		L"could not be copied.\n"
+		L"Otherwise it runs until the end. A missing or unreadable source stops the\n"
+		L"copy after retries. Ctrl+C or Stop aborts as soon as open files can be\n"
+		L"closed; partly written destinations are left as they are. The copy also\n"
+		L"stops after more than 10000 files could not be copied.\n"
 		L"\n"
 		L"-h, --help\n"
 		L"        Show this help.\n"
@@ -3395,7 +3485,7 @@ static void help(void)
 		L"        Overwrite existing files. Without this, a check runs before the\n"
 		L"        copy. When any existing file would be replaced, the copy does not\n"
 		L"        start. The check counts up to 1000 files and writes one line to\n"
-		L"        the error output.\n"
+		L"        the error output, ending with Use -f or --force to copy anyway.\n"
 		L"        The window shows that same line and asks before it copies.\n"
 		L"\n"
 		L"-n, --no-verify\n"
@@ -3418,9 +3508,9 @@ static void help(void)
 		L"        written. The first line names the columns. With -n:\n"
 		L"        \"<src_path>\", <src_bytes>, \"<dst_path>\", \"OK\"/\"ERROR\"\n"
 		L"        Compared by size:\n"
-		L"        \"<src_path>\", <src_bytes>, \"<dst_path>\", <dst_bytes>, \"OK\"/\"MISSMATCH\"\n"
+		L"        \"<src_path>\", <src_bytes>, \"<dst_path>\", <dst_bytes>, \"OK\"/\"MISMATCH\"\n"
 		L"        With -m or -md5 the row also stores both hashes:\n"
-		L"        \"<src_path>\", <src_bytes>, \"<src_md5>\", \"<dst_path>\", <dst_bytes>, \"<dst_md5>\", \"OK\"/\"MISSMATCH\"\n"
+		L"        \"<src_path>\", <src_bytes>, \"<src_md5>\", \"<dst_path>\", <dst_bytes>, \"<dst_md5>\", \"OK\"/\"MISMATCH\"\n"
 		L"\n"
 		L"-j, --jobs N\n"
 		L"        Use at most N worker threads, from 1 to the number of CPU cores.\n"
@@ -3592,7 +3682,9 @@ static void set_csv_path(LPCWSTR path)
 
 	if (!path || !path[0])
 		return;
-	copy = wcsdup_w(path);
+	copy = full_path(path);
+	if (!copy)
+		copy = wcsdup_w(path);
 	if (!copy)
 		return;
 	if (g_csv_path)
@@ -3640,9 +3732,11 @@ int main(void)
 	_setmode(_fileno(stderr), _O_U8TEXT);
 	g_tty = _isatty(_fileno(stdout));
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+	SetConsoleCtrlHandler(console_ctrl, TRUE);
 	SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
 	InitializeCriticalSection(&g_out_lock);
 	g_out_lock_ready = 1;
+	start_stop_watcher();
 	ZeroMemory(&queue, sizeof(queue));
 	ZeroMemory(&checks, sizeof(checks));
 	ZeroMemory(&workers, sizeof(workers));
@@ -3829,44 +3923,37 @@ int main(void)
 	argv = NULL;
 
 	for (s = 0; s < nsrc; s++) {
+		if (user_stopped())
+			break;
 		if (path_has_bad_name(sources[s])) {
 			int colon = 0;
 
 			bad_file_name(sources[s] + root_prefix_len(sources[s]), &colon);
 			if (colon)
-				caution(L"skipping \"%s\": a colon is not a file name. Thumbs.db:encryptable is a thumbnail stream, not a file that can be copied",
+				warn(L"the copy did not start. Skipping \"%s\": a colon is not a file name",
 					sources[s]);
 			else
-				caution(L"skipping \"%s\": the name is not a valid Windows file name",
+				warn(L"the copy did not start. Skipping \"%s\": the name is not a valid Windows file name",
 					sources[s]);
-			InterlockedIncrement(&g_walk_err);
-			continue;
+			InterlockedIncrement(&g_read_fail);
+			goto done;
 		}
-		attr = get_attrs(sources[s]);
+		attr = get_attrs_retry(sources[s]);
 		if (attr == INVALID_FILE_ATTRIBUTES) {
-			caution(L"source was not found: \"%s\"", sources[s]);
-			InterlockedIncrement(&g_walk_err);
-			continue;
+			warn(L"the copy did not start. Source was not found: \"%s\"", sources[s]);
+			InterlockedIncrement(&g_read_fail);
+			goto done;
 		}
 		any = 1;
+	}
+	if (user_stopped()) {
+		fwprintf(stdout, L"Copy stopped\n");
+		fflush(stdout);
+		goto done;
 	}
 	if (!any) {
 		warn(L"the copy did not start because no source could be copied");
 		goto done;
-	}
-
-	if (g_csv_path) {
-		DWORD csv_err = 0;
-
-		if (!csv_can_write(g_csv_path, &csv_err)) {
-			WCHAR msg[512];
-
-			sysmsg(csv_err, msg, 512);
-			warn(L"the copy did not start. Cannot write the protocol file \"%s\": %s",
-				g_csv_path, msg);
-			g_csv_err = 1;
-			goto done;
-		}
 	}
 
 	attr = get_attrs(dest);
@@ -3895,6 +3982,20 @@ int main(void)
 		}
 	}
 
+	if (g_csv_path) {
+		DWORD csv_err = 0;
+
+		if (!csv_can_write(g_csv_path, &csv_err)) {
+			WCHAR msg[512];
+
+			sysmsg(csv_err, msg, 512);
+			warn(L"the copy did not start. Cannot write the protocol file \"%s\": %s",
+				g_csv_path, msg);
+			g_csv_err = 1;
+			goto done;
+		}
+	}
+
 	if (queue_init(&queue)) {
 		warn(L"the copy did not start. Cannot create the copy queue");
 		goto done;
@@ -3904,14 +4005,26 @@ int main(void)
 	if (!g_force) {
 		g_overwrite_pass = 1;
 		for (s = 0; s < nsrc; s++) {
-			if (g_scan_stop)
+			if (user_stopped() || g_scan_stop || g_read_fail)
 				break;
-			attr = get_attrs(sources[s]);
-			if (attr == INVALID_FILE_ATTRIBUTES)
-				continue;
+			attr = get_attrs_retry(sources[s]);
+			if (attr == INVALID_FILE_ATTRIBUTES) {
+				warn(L"the copy did not start. Source was not found: \"%s\"", sources[s]);
+				InterlockedIncrement(&g_read_fail);
+				break;
+			}
 			add_source(&queue, sources[s], dest);
 		}
 		g_overwrite_pass = 0;
+		if (user_stopped()) {
+			fwprintf(stdout, L"Copy stopped\n");
+			fflush(stdout);
+			goto done;
+		}
+		if (g_read_fail) {
+			warn(L"the copy did not start because a source could not be read");
+			goto done;
+		}
 		if (g_overwrite > 0) {
 			report_overwrites();
 			rc = 1;
@@ -3930,16 +4043,29 @@ int main(void)
 	fflush(stdout);
 	tick_start(&run_clock);
 	for (s = 0; s < nsrc; s++) {
-		attr = get_attrs(sources[s]);
-		if (attr == INVALID_FILE_ATTRIBUTES)
-			continue;
+		if (user_stopped() || g_scan_stop || g_read_fail)
+			break;
+		attr = get_attrs_retry(sources[s]);
+		if (attr == INVALID_FILE_ATTRIBUTES) {
+			warn(L"source not found: \"%s\"", sources[s]);
+			InterlockedIncrement(&g_read_fail);
+			break;
+		}
 		add_source(&queue, sources[s], dest);
 	}
-	start_stop_watcher();
+	if (user_stopped()) {
+		fwprintf(stdout, L"Copy stopped\n");
+		fflush(stdout);
+		goto done;
+	}
+	if (g_read_fail) {
+		warn(L"the copy did not start because a source could not be read");
+		goto done;
+	}
+	create_planned_dirs();
 	if (g_queued) {
 		const wchar_t *note = L"";
 
-		create_planned_dirs();
 		if (g_verify == VERIFY_MD5 || (g_verify == VERIFY_SIZE && check_n > 0)) {
 			if (work_init(&checks)) {
 				warn(L"the copy did not start. Cannot create the check queue");
@@ -3999,13 +4125,13 @@ int main(void)
 			enqueue_src_hashes(&checks);
 		pool_join(&workers, &queue);
 		copy_running = 0;
-		stamp_dirs();
 		progress_stop();
 		if (user_stopped()) {
 			fwprintf(stdout, L"Copy stopped\n");
 			fflush(stdout);
 			goto done;
 		}
+		stamp_dirs();
 		print_copy_summary();
 		if (InterlockedCompareExchange(&g_fail_stop, 0, 0)) {
 			warn(L"the copy was stopped. More than 10000 files could not be copied");
@@ -4032,18 +4158,28 @@ int main(void)
 			pool_join_work(&checkers, &checks);
 			check_running = 0;
 			progress_stop();
+			if (user_stopped()) {
+				fwprintf(stdout, L"Copy stopped\n");
+				fflush(stdout);
+				goto done;
+			}
 			write_csv();
 			print_check_summary();
 		} else if (!g_verify_oom) {
 			write_csv();
-			print_protocol();
-			fflush(stdout);
+			if (g_verify == VERIFY_NONE) {
+				print_protocol();
+				fflush(stdout);
+			} else {
+				print_check_summary();
+			}
 		}
 		print_run_summary(tick_ms(&run_clock));
-	} else if (g_warn || g_walk_err) {
+	} else if (g_warn || g_walk_err || g_read_fail) {
 		warn(L"the copy did not start because no file could be queued");
 		goto done;
 	} else {
+		stamp_dirs();
 		print_copy_summary();
 		write_csv();
 		if (g_verify == VERIFY_NONE) {
@@ -4055,13 +4191,16 @@ int main(void)
 		print_run_summary(tick_ms(&run_clock));
 	}
 
-	rc = (g_warn || g_copy_fail || g_bad || g_csv_err || g_verify_oom) ? 1 : 0;
+	rc = (g_warn || g_copy_fail || g_bad || g_csv_err || g_verify_oom || g_read_fail) ? 1 : 0;
 
 done:
 	progress_stop();
 	if (copy_running) {
+		InterlockedExchange(&g_stop, 1);
 		pool_join(&workers, &queue);
-		stamp_dirs();
+		/* Stop leaves destinations as they are; do not stamp. */
+		if (!user_stopped())
+			stamp_dirs();
 	}
 	if (check_running) {
 		InterlockedExchange(&g_stop, 1);

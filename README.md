@@ -42,7 +42,7 @@ Requires MinGW-w64 (`x86_64-w64-mingw32-gcc`, `windres`).
 ./make-exe.sh
 ```
 
-Release zip (`speedcopy.exe`, `README.md`, `LICENSE`):
+Release zip (`speedcopy.exe`, `README.md`, `LICENSE`, `DISCLAIMER`):
 
 ```bash
 ./make-zip.sh
@@ -50,6 +50,6 @@ Release zip (`speedcopy.exe`, `README.md`, `LICENSE`):
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [DISCLAIMER](DISCLAIMER).
 
 Author: Markus Thilo \<markus.thilo@proton.me\>

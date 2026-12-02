@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -70,6 +71,7 @@ int speedcopy_correct_jobs(const wchar_t *s, int *out);
 static HFONT g_font;
 static HBRUSH g_br_back, g_br_ok, g_br_run, g_br_err, g_br_err2;
 static HWND g_log, g_status;
+static WNDPROC g_src_prev;
 static int g_state, g_blink, g_busy, g_fix_jobs;
 static int g_min_w = 760, g_min_h = 680;
 static CRITICAL_SECTION g_lock;
@@ -205,6 +207,29 @@ static const wchar_t *clip_log_line(const wchar_t *line, wchar_t *buf)
 	return buf;
 }
 
+static void grow_log_limit(int need)
+{
+	int n, lim, neu;
+
+	if (!g_log)
+		return;
+	n = GetWindowTextLengthW(g_log);
+	lim = (int)SendMessageW(g_log, EM_GETLIMITTEXT, 0, 0);
+	if (lim <= 0)
+		lim = 4 * 1024 * 1024;
+	if (n + need + 8 <= lim)
+		return;
+	neu = lim;
+	while (neu < n + need + 8 && neu < 64 * 1024 * 1024) {
+		if (neu > 32 * 1024 * 1024)
+			neu = 64 * 1024 * 1024;
+		else
+			neu *= 2;
+	}
+	if (neu > lim)
+		SendMessageW(g_log, EM_SETLIMITTEXT, (WPARAM)neu, 0);
+}
+
 static void append_log(const wchar_t *line)
 {
 	wchar_t clipped[513];
@@ -215,6 +240,7 @@ static void append_log(const wchar_t *line)
 	line = clip_log_line(line, clipped);
 	clear_log_progress();
 	n = GetWindowTextLengthW(g_log);
+	grow_log_limit(lstrlenW(line) + 2);
 	SendMessageW(g_log, EM_SETSEL, (WPARAM)n, (LPARAM)n);
 	SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)line);
 	SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
@@ -232,6 +258,7 @@ static void log_progress(const wchar_t *line)
 	end = GetWindowTextLengthW(g_log);
 	if (g_prog_at < 0 || g_prog_at > end)
 		g_prog_at = end;
+	grow_log_limit(lstrlenW(line) + 2);
 	SendMessageW(g_log, EM_SETSEL, (WPARAM)g_prog_at, (LPARAM)end);
 	SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)line);
 	SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
@@ -498,6 +525,29 @@ static int source_listed(const wchar_t *text, const wchar_t *path)
 	return found;
 }
 
+static void update_copy_button(HWND hwnd);
+
+static int is_drive_root_path(const wchar_t *path)
+{
+	wchar_t full[PATH_CAP];
+	DWORD n;
+	const wchar_t *p = path;
+
+	if (!path || !path[0])
+		return 0;
+	n = GetFullPathNameW(path, PATH_CAP, full, NULL);
+	if (n && n < PATH_CAP)
+		p = full;
+	if (((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z'))
+		&& p[1] == L':') {
+		if (!p[2])
+			return 1;
+		if (p[2] == L'\\' && !p[3])
+			return 1;
+	}
+	return 0;
+}
+
 static void append_source(HWND hwnd, const wchar_t *path)
 {
 	HWND ed = GetDlgItem(hwnd, ID_SRCLIST);
@@ -520,6 +570,122 @@ static void append_source(HWND hwnd, const wchar_t *path)
 	SendMessageW(ed, EM_SCROLLCARET, 0, 0);
 	if (cur)
 		LocalFree(cur);
+}
+
+/* A drive letter is never kept as a source. Its top-level children are added. */
+static int add_source_path(HWND hwnd, const wchar_t *path)
+{
+	wchar_t full[PATH_CAP], pattern[PATH_CAP], child[PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE find;
+	size_t n;
+	int got = 0;
+
+	if (!path || !path[0])
+		return 0;
+	if (!is_drive_root_path(path)) {
+		append_source(hwnd, path);
+		return 1;
+	}
+	n = GetFullPathNameW(path, PATH_CAP, full, NULL);
+	if (!n || n >= PATH_CAP) {
+		wcsncpy(full, path, PATH_CAP - 1);
+		full[PATH_CAP - 1] = 0;
+	}
+	n = wcslen(full);
+	while (n > 0 && full[n - 1] == L'\\')
+		n--;
+	if (n + 3 >= PATH_CAP)
+		return 0;
+	memcpy(pattern, full, n * sizeof(wchar_t));
+	pattern[n] = L'\\';
+	pattern[n + 1] = L'*';
+	pattern[n + 2] = 0;
+	find = FindFirstFileW(pattern, &fd);
+	if (find == INVALID_HANDLE_VALUE)
+		return 0;
+	do {
+		size_t name_n;
+
+		if (fd.cFileName[0] == L'.' &&
+			(fd.cFileName[1] == 0 ||
+			 (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)))
+			continue;
+		name_n = wcslen(fd.cFileName);
+		if (n + 1 + name_n >= PATH_CAP)
+			continue;
+		memcpy(child, full, n * sizeof(wchar_t));
+		child[n] = L'\\';
+		memcpy(child + n + 1, fd.cFileName, (name_n + 1) * sizeof(wchar_t));
+		append_source(hwnd, child);
+		got++;
+	} while (FindNextFileW(find, &fd));
+	FindClose(find);
+	return got;
+}
+
+static void expand_drive_sources(HWND hwnd)
+{
+	wchar_t *text;
+	struct srcs s;
+	int i, need = 0;
+
+	text = edit_text(hwnd, ID_SRCLIST);
+	if (!text)
+		return;
+	s.p = NULL;
+	s.n = s.cap = 0;
+	if (!parse_source_text(text, &s)) {
+		srcs_free(&s);
+		LocalFree(text);
+		return;
+	}
+	LocalFree(text);
+	for (i = 0; i < s.n; i++) {
+		if (is_drive_root_path(s.p[i])) {
+			need = 1;
+			break;
+		}
+	}
+	if (!need) {
+		srcs_free(&s);
+		return;
+	}
+	SetWindowTextW(GetDlgItem(hwnd, ID_SRCLIST), L"");
+	for (i = 0; i < s.n; i++)
+		add_source_path(hwnd, s.p[i]);
+	srcs_free(&s);
+	update_copy_button(hwnd);
+}
+
+static void handle_drop(HWND hwnd, HDROP drop)
+{
+	UINT n, i;
+	wchar_t path[PATH_CAP];
+
+	if (g_busy) {
+		DragFinish(drop);
+		return;
+	}
+	n = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+	for (i = 0; i < n; i++) {
+		UINT len = DragQueryFileW(drop, i, path, PATH_CAP);
+
+		if (!len || len >= PATH_CAP || !path[0])
+			continue;
+		add_source_path(hwnd, path);
+	}
+	DragFinish(drop);
+	update_copy_button(hwnd);
+}
+
+static LRESULT CALLBACK src_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	if (msg == WM_DROPFILES) {
+		handle_drop(GetParent(hwnd), (HDROP)wp);
+		return 0;
+	}
+	return CallWindowProcW(g_src_prev, hwnd, msg, wp, lp);
 }
 
 static int last_source(HWND hwnd, wchar_t *dst, size_t cap)
@@ -577,8 +743,7 @@ static int take_selection(HWND owner, IExplorerBrowser *eb)
 		if (FAILED(IShellItemArray_GetItemAt(items, i, &item)) || !item)
 			continue;
 		if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)) && path && path[0]) {
-			append_source(owner, path);
-			got++;
+			got += add_source_path(owner, path);
 		}
 		if (path)
 			CoTaskMemFree(path);
@@ -936,16 +1101,10 @@ static int ends_with(const char *line, const char *tail)
 	return memcmp(line + n - tail_n, tail, tail_n) == 0;
 }
 
-/* The count line ends with "overwritten." The next line tells a console
- * user to pass -f. Either one opens the dialog, once. */
+/* One line ends with the force hint. That opens the dialog, once. */
 static int is_overwrite_line(const char *line)
 {
-	return ends_with(line, "overwritten.");
-}
-
-static int is_force_hint(const char *line)
-{
-	return strcmp(line, "Use -f or --force to copy anyway.") == 0;
+	return ends_with(line, "Use -f or --force to copy anyway.");
 }
 
 static wchar_t *with_force(const wchar_t *cmd)
@@ -1010,10 +1169,6 @@ static void deliver_line(HWND hwnd, HANDLE in_wr, char *line, size_t ln, int pro
 	text = normalize_line(line);
 	if (!progress && is_overwrite_line(text)) {
 		ask_overwrite(hwnd, text);
-		return;
-	}
-	if (!progress && is_force_hint(text)) {
-		ask_overwrite(hwnd, "Files already exist and would be overwritten.");
 		return;
 	}
 	if (progress && strcmp(line, "...") == 0) {
@@ -1277,6 +1432,7 @@ static void set_busy(HWND hwnd, int busy)
 	for (i = 0; i < (int)(sizeof(off) / sizeof(off[0])); i++)
 		EnableWindow(GetDlgItem(hwnd, off[i]), !busy);
 	EnableWindow(GetDlgItem(hwnd, ID_STOP), busy);
+	DragAcceptFiles(GetDlgItem(hwnd, ID_SRCLIST), !busy);
 	if (busy)
 		EnableWindow(GetDlgItem(hwnd, ID_START), FALSE);
 	else
@@ -1449,6 +1605,7 @@ static void start_copy(HWND hwnd)
 
 	if (g_busy)
 		return;
+	expand_drive_sources(hwnd);
 	if (!build_cmd(hwnd, &cmd, &exe))
 		return;
 	j = LocalAlloc(LMEM_FIXED, sizeof(*j));
@@ -1504,7 +1661,6 @@ static void stop_copy(HWND hwnd)
 static void on_done(HWND hwnd, int rc, int stopped)
 {
 	set_busy(hwnd, 0);
-	EnableWindow(GetDlgItem(hwnd, ID_QUIT), TRUE);
 	if (stopped)
 		set_status(hwnd, ST_ERR, L"Stopped");
 	else if (rc == 2)
@@ -1525,7 +1681,9 @@ static void show_help(HWND hwnd)
 		L"Size or MD5 checks run alongside the copy. None copies only.\n\n"
 		L"Sources\n"
 		L"One path per line. Type a path, or paste paths with Ctrl-V. "
-		L"Add selects several files and folders at once. Remove deletes the line at the cursor. "
+		L"Drag files or folders onto the field. "
+		L"Add files/folders selects several files and folders at once. Remove deletes the line at the cursor. "
+		L"A drive letter is not kept as a source; its top-level files and folders are added instead. "
 		L"Junctions and symbolic links are skipped. "
 		L"Names that are not regular files are skipped.\n\n"
 		L"Destination folder\n"
@@ -1535,11 +1693,11 @@ static void show_help(HWND hwnd)
 		L"The copy does not start when that directory cannot be written. "
 		L"If any file would be replaced, SpeedCopy shows how many and asks before copying. "
 		L"That line is the same one written to the error output: "
-		L"1 file already exists and would be overwritten, "
-		L"N files already exist and would be overwritten, "
-		L"or >1000 files already exist and would be overwritten. "
+		L"1 file already exists and would be overwritten. Use -f or --force to copy anyway, "
+		L"N files already exist and would be overwritten. Use -f or --force to copy anyway, "
+		L"or >1000 files already exist and would be overwritten. Use -f or --force to copy anyway. "
 		L"No leaves every file as it is and does not start the copy. "
-		L"Stop leaves finished files and deletes a file that was only partly copied. "
+		L"Stop leaves finished files and partly written destinations as they are. "
 		L"The copy stops when more than 10000 files could not be copied. "
 		L"Times and ordinary attributes are kept.\n\n"
 		L"Protocol CSV\n"
@@ -1547,9 +1705,10 @@ static void show_help(HWND hwnd)
 		L"If that file already exists, SpeedCopy asks before replacing it. "
 		L"The copy does not start when the file cannot be written. "
 		L"It is written after the copy. Checks still running finish before it is written. "
+		L"Stop aborts before the protocol is written. "
 		L"The first line names the columns. "
 		L"No verification stores the two paths, the source size, and OK or ERROR. "
-		L"Size stores the two paths, the two sizes, and OK or MISSMATCH. "
+		L"Size stores the two paths, the two sizes, and OK or MISMATCH. "
 		L"MD5 also stores both hashes.\n\n"
 		L"Verify\n"
 		L"None copies only. "
@@ -1565,7 +1724,13 @@ static void show_help(HWND hwnd)
 		L"With no verification there are no check threads, and at most 4 threads copy, "
 		L"because more full-speed copies slow the disks. "
 		L"Each copy thread holds two 512 MiB buffers. Arrows stop at 1 and at the number of CPU cores. "
-		L"A typed number below 1 becomes 1, and a number above the core count becomes that count.";
+		L"A typed number below 1 becomes 1, and a number above the core count becomes that count.\n\n"
+		L"Disclaimer\n"
+		L"Provided AS IS, without warranty of any kind. Use at your own risk. "
+		L"No liability for data loss, incomplete or failed copies, misleading checks, or other damages, "
+		L"except where United States or European Union law does not allow that limit. "
+		L"You are responsible for lawful use and for validating the software for your purpose. "
+		L"See DISCLAIMER and LICENSE.";
 
 	MessageBoxW(hwnd, text, L"SpeedCopy", MB_OK | MB_ICONINFORMATION);
 }
@@ -1736,7 +1901,7 @@ static void create_ui(HWND hwnd)
 	g_br_back = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
 
 	mkctl(hwnd, L"STATIC", L"Sources", SS_LEFT, ID_LAB_SRC);
-	mkctl(hwnd, L"BUTTON", L"Add", WS_TABSTOP | BS_PUSHBUTTON, ID_ADD);
+	mkctl(hwnd, L"BUTTON", L"Add files/folders", WS_TABSTOP | BS_PUSHBUTTON, ID_ADD);
 	mkctl(hwnd, L"BUTTON", L"Remove", WS_TABSTOP | BS_PUSHBUTTON, ID_REMOVE);
 	sources = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
@@ -1744,6 +1909,8 @@ static void create_ui(HWND hwnd)
 		0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_SRCLIST, GetModuleHandleW(NULL), NULL);
 	SendMessageW(sources, WM_SETFONT, (WPARAM)g_font, TRUE);
 	SendMessageW(sources, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
+	g_src_prev = (WNDPROC)SetWindowLongPtrW(sources, GWLP_WNDPROC, (LONG_PTR)src_proc);
+	DragAcceptFiles(sources, TRUE);
 
 	mkctl(hwnd, L"STATIC", L"Destination folder", SS_LEFT | SS_CENTERIMAGE, ID_LAB_DEST);
 	mkedit(hwnd, ID_DEST);
@@ -1792,14 +1959,13 @@ static void create_ui(HWND hwnd)
 	mkctl(hwnd, L"BUTTON", L"Quit", WS_TABSTOP | BS_PUSHBUTTON, ID_QUIT);
 	EnableWindow(GetDlgItem(hwnd, ID_START), FALSE);
 	EnableWindow(GetDlgItem(hwnd, ID_STOP), FALSE);
-	EnableWindow(GetDlgItem(hwnd, ID_QUIT), FALSE);
 
 	log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
 		ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
 		0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_LOG, GetModuleHandleW(NULL), NULL);
 	SendMessageW(log, WM_SETFONT, (WPARAM)g_font, TRUE);
-	SendMessageW(log, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
+	SendMessageW(log, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
 	g_log = log;
 
 	g_status = mkctl(hwnd, L"STATIC", L"Ready",
@@ -1907,11 +2073,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_APP_OVERWRITE: {
 		wchar_t ask[240];
-		const wchar_t *msg = (const wchar_t *)lp;
+		const wchar_t *text = (const wchar_t *)lp;
 
-		if (!msg || !msg[0])
-			msg = L"Files already exist and would be overwritten.";
-		_snwprintf(ask, 240, L"%s\n\nCopy anyway?", msg);
+		if (!text || !text[0])
+			text = L"Files already exist and would be overwritten.";
+		_snwprintf(ask, 240, L"%s\n\nCopy anyway?", text);
 		ask[239] = 0;
 		SetForegroundWindow(hwnd);
 		return MessageBoxW(hwnd, ask, L"SpeedCopy",

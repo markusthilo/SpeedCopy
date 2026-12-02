@@ -14,7 +14,7 @@ fi
 
 out="SpeedCopy_v${ver}.zip"
 rm -f "$out"
-python3 - "$out" speedcopy.exe README.md LICENSE <<'PY'
+python3 - "$out" speedcopy.exe README.md LICENSE DISCLAIMER <<'PY'
 import sys
 import zipfile
 

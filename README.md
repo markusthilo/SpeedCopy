@@ -14,7 +14,7 @@ This is a one file standalone application - `speedcopy.exe` is all you need. No 
 - No verification (`-n` / `--no-verify`), size check by default, or MD5 (`-m` / `-md5`)
 - Checks run on other tasks during the copy. The copy does not wait on them
 - Optional UTF-8 CSV protocol (`-c` / `--csv`)
-- Parallel threads (`-j` / `--jobs`), at most one per CPU core. With no verification, at most 4 copy threads
+- Parallel threads (`-j` / `--jobs`): default is half the available threads, at most 8; `-j` can raise that up to the CPU core count
 - Keeps creation, access, and write times, plus ordinary attributes
 - Junctions and symbolic links are skipped
 - Long paths are supported

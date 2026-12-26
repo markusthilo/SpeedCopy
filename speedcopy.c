@@ -44,7 +44,7 @@
 #include <winioctl.h>
 #include <shellapi.h>
 
-const wchar_t SPEEDCOPY_VERSION[] = L"1.0.0-2026-12-02";
+const wchar_t SPEEDCOPY_VERSION[] = L"1.0.1-2026-12-26";
 #define VERSION SPEEDCOPY_VERSION
 #include <io.h>
 #include <fcntl.h>
@@ -71,10 +71,9 @@ const wchar_t SPEEDCOPY_VERSION[] = L"1.0.0-2026-12-02";
 #define SHARE_ANY (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 #define OVERWRITE_COUNT_LIMIT 1000
 #define COPY_FAIL_LIMIT 10000
-/* With no verification every thread copies at full speed. More than a few
- * of those at once make the disks slower, so the copy stays under this
- * even when the job limit is higher. */
-#define COPY_ONLY_THREADS 4
+/* Proposed job count never exceeds this. The user may still raise -j or
+ * the Jobs field up to the number of CPU cores. */
+#define JOBS_PROPOSE_MAX 8
 
 static CRITICAL_SECTION g_out_lock;
 static volatile LONG g_out_lock_ready;
@@ -1104,16 +1103,38 @@ static int set_eof(HANDLE file, ULONGLONG n)
 	return SetFilePointerEx(file, pos, NULL, FILE_BEGIN) && SetEndOfFile(file);
 }
 
-static void shrink_file(LPCWSTR path, ULONGLONG n)
+/* Remove a destination that was not copied in full. Never used on a source. */
+static int drop_incomplete_dest(LPCWSTR path)
 {
-	HANDLE h = open_file(path, GENERIC_WRITE,
-		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+	LPWSTR owned = NULL;
+	LPCWSTR p;
+	int attempt;
 
-	if (h == INVALID_HANDLE_VALUE)
-		return;
-	set_eof(h, n);
-	CloseHandle(h);
+	if (!path || !path[0])
+		return 1;
+	clear_readonly(path);
+	p = as_api(path, &owned);
+	for (attempt = 0; attempt < IO_ATTEMPTS; attempt++) {
+		if (DeleteFileW(p)) {
+			if (owned)
+				LocalFree(owned);
+			return 1;
+		}
+		if (GetLastError() == ERROR_FILE_NOT_FOUND
+			|| GetLastError() == ERROR_PATH_NOT_FOUND) {
+			if (owned)
+				LocalFree(owned);
+			return 1;
+		}
+		if (attempt + 1 < IO_ATTEMPTS) {
+			Sleep(20u * (attempt + 1));
+			clear_readonly(path);
+		}
+	}
+	if (owned)
+		LocalFree(owned);
+	warn(L"cannot remove incomplete destination \"%s\"", path);
+	return 0;
 }
 
 static int begin_io(HANDLE file, struct io_slot *op, int write, void *buf, DWORD len, ULONGLONG offset)
@@ -1233,7 +1254,7 @@ static DWORD create_preallocated(LPCWSTR path, ULONGLONG logical)
 	if (logical && !set_eof(h, logical)) {
 		err = GetLastError();
 		CloseHandle(h);
-		shrink_file(path, 0);
+		drop_incomplete_dest(path);
 		return err ? err : ERROR_GEN_FAILURE;
 	}
 	CloseHandle(h);
@@ -1466,8 +1487,8 @@ static DWORD copy_sync_handle(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path,
 	}
 	CloseHandle(src);
 	CloseHandle(dst);
-	if (err && !user_stopped())
-		shrink_file(dst_path, at);
+	if (err)
+		drop_incomplete_dest(dst_path);
 	return err;
 }
 
@@ -1495,6 +1516,7 @@ static DWORD copy_span_retry(LPCWSTR src_path, LPCWSTR dst_path, LPVOID buf[2], 
 
 		if (user_stopped()) {
 			set_err(oe, ERROR_CANCELLED, dst_path, L"Stop");
+			drop_incomplete_dest(dst_path);
 			return oe->code;
 		}
 		if (hash)
@@ -1511,28 +1533,26 @@ static DWORD copy_span_retry(LPCWSTR src_path, LPCWSTR dst_path, LPVOID buf[2], 
 		}
 		if (!err)
 			return 0;
-		/* Stop leaves the destination as it is. A real error shrinks to what was written. */
-		if (user_stopped())
-			return err;
-		shrink_file(dst_path, committed);
-		if (unsup) {
-			*fallback = 1;
-			shrink_file(dst_path, 0);
+		if (user_stopped()) {
+			drop_incomplete_dest(dst_path);
 			return err;
 		}
-		if (last || !io_too_big(err))
+		if (unsup) {
+			*fallback = 1;
+			drop_incomplete_dest(dst_path);
 			return err;
+		}
+		if (last || !io_too_big(err)) {
+			drop_incomplete_dest(dst_path);
+			return err;
+		}
 		use >>= 1;
 	}
 }
 
 static void delete_path(LPCWSTR path)
 {
-	LPWSTR owned = NULL;
-
-	DeleteFileW(as_api(path, &owned));
-	if (owned)
-		LocalFree(owned);
+	drop_incomplete_dest(path);
 }
 
 static int hash_hole(struct md5 *hash, void *buf, DWORD cap, ULONGLONG n)
@@ -1597,6 +1617,7 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 			set_err(oe, GetLastError(), dst_path, L"Set size");
 			*err_out = oe->code;
 			CloseHandle(dst);
+			drop_incomplete_dest(dst_path);
 			return 1;
 		}
 	}
@@ -1626,6 +1647,7 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 			set_err(oe, qerr ? qerr : ERROR_GEN_FAILURE, src_path, L"Read");
 			*err_out = oe->code;
 			CloseHandle(dst);
+			drop_incomplete_dest(dst_path);
 			return 1;
 		}
 		for (i = 0; i < n; i++) {
@@ -1641,6 +1663,7 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 				set_err(oe, ERROR_CANCELLED, dst_path, L"Stop");
 				*err_out = oe->code;
 				CloseHandle(dst);
+				drop_incomplete_dest(dst_path);
 				return 1;
 			}
 			at = off;
@@ -1654,12 +1677,14 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 					set_err(oe, ERROR_CANCELLED, dst_path, L"Stop");
 					*err_out = oe->code;
 					CloseHandle(dst);
+					drop_incomplete_dest(dst_path);
 					return 1;
 				}
 				if (!io_at(src, 0, buf, chunk, at)) {
 					set_err(oe, GetLastError(), src_path, L"Read");
 					*err_out = oe->code;
 					CloseHandle(dst);
+					drop_incomplete_dest(dst_path);
 					return 1;
 				}
 				if (hash)
@@ -1668,6 +1693,7 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 					set_err(oe, GetLastError(), dst_path, L"Write");
 					*err_out = oe->code;
 					CloseHandle(dst);
+					drop_incomplete_dest(dst_path);
 					return 1;
 				}
 				InterlockedAdd64(&g_copy_progress, (LONG64)chunk);
@@ -1692,6 +1718,7 @@ static int copy_sparse(HANDLE src, LPCWSTR src_path, LPCWSTR dst_path, void *buf
 		set_err(oe, ERROR_CANCELLED, dst_path, L"Stop");
 		*err_out = oe->code;
 		CloseHandle(dst);
+		drop_incomplete_dest(dst_path);
 		return 1;
 	}
 	CloseHandle(dst);
@@ -2064,19 +2091,40 @@ int speedcopy_job_limit(void)
 	return (int)cores;
 }
 
+static unsigned speedcopy_thread_count(void)
+{
+	SYSTEM_INFO si;
+	unsigned threads;
+
+	GetSystemInfo(&si);
+	threads = si.dwNumberOfProcessors;
+	if (threads < 1)
+		threads = 1;
+	return threads;
+}
+
 int speedcopy_optimum_jobs(void)
 {
 	MEMORYSTATUSEX mem;
-	unsigned cores, cap, jobs;
+	unsigned cores, threads, cap, jobs;
 
 	cores = (unsigned)speedcopy_job_limit();
+	threads = speedcopy_thread_count();
+	jobs = threads / 2;
+	if (jobs < 1)
+		jobs = 1;
+	if (jobs > JOBS_PROPOSE_MAX)
+		jobs = JOBS_PROPOSE_MAX;
+	if (jobs > cores)
+		jobs = cores;
 	cap = cores;
 	mem.dwLength = sizeof(mem);
 	if (GlobalMemoryStatusEx(&mem) && mem.ullTotalPhys)
 		cap = (unsigned)(mem.ullTotalPhys / 2 / (2ull * BLOCK_SIZE));
 	if (cap < 1)
 		cap = 1;
-	jobs = cores < cap ? cores : cap;
+	if (jobs > cap)
+		jobs = cap;
 	if (jobs < 1)
 		jobs = 1;
 	return (int)jobs;
@@ -2134,8 +2182,6 @@ static void thread_plan(int *copy_n, int *check_n)
 	*copy_n = 1;
 	*check_n = 0;
 	if (g_verify == VERIFY_NONE) {
-		if (limit > COPY_ONLY_THREADS)
-			limit = COPY_ONLY_THREADS;
 		if (limit > slots)
 			limit = slots;
 		*copy_n = limit;
@@ -3475,8 +3521,10 @@ static void help(void)
 		L"The command line never asks a question. It stops when the copy cannot start.\n"
 		L"Otherwise it runs until the end. A missing or unreadable source stops the\n"
 		L"copy after retries. Ctrl+C or Stop aborts as soon as open files can be\n"
-		L"closed; partly written destinations are left as they are. The copy also\n"
-		L"stops after more than 10000 files could not be copied.\n"
+		L"closed. A destination file that was not copied in full is deleted,\n"
+		L"after Stop and after a read or write error. Finished files stay.\n"
+		L"Source files are only read. The copy also stops after more than 10000\n"
+		L"files could not be copied.\n"
 		L"\n"
 		L"-h, --help\n"
 		L"        Show this help.\n"
@@ -3516,13 +3564,12 @@ static void help(void)
 		L"        Use at most N worker threads, from 1 to the number of CPU cores.\n"
 		L"        A smaller number is raised to 1 and a larger number is lowered\n"
 		L"        to that count. Copy threads and check threads together stay\n"
-		L"        within N. --job is the same option. With -n or --no-verify there\n"
-		L"        are no check threads, and at most 4 threads copy, because more\n"
-		L"        full-speed copies slow the disks. Each copy thread holds two\n"
-		L"        512 MiB buffers. Without this option the limit is one thread per\n"
-		L"        core, lowered when those buffers would use more than half of\n"
-		L"        memory. A size check uses one thread and no copy buffer. MD5\n"
-		L"        uses part of the same limit and does not run on a copy thread.\n"
+		L"        within N. --job is the same option. Each copy thread holds two\n"
+		L"        512 MiB buffers. Without this option the limit is half the\n"
+		L"        available threads, at most 8, lowered when those buffers would\n"
+		L"        use more than half of memory. A size check uses one thread and\n"
+		L"        no copy buffer. MD5 uses part of the same limit and does not run\n"
+		L"        on a copy thread.\n"
 		L"\n"
 		L"-s, --source PATH\n"
 		L"        A file or directory to copy. Repeat this for every source.\n"
@@ -3539,6 +3586,8 @@ static void help(void)
 		L"\n"
 		L"Paths use \\ between directories and files. A trailing \\ is ignored, except on a drive root.\n"
 		L"Junctions, symbolic links, and other names that point elsewhere are skipped.\n"
+		L"A destination inside a source is skipped. A source is never opened for write,\n"
+		L"and SpeedCopy never deletes or changes a source file.\n"
 		L"A file whose data is not on this disk is skipped. Reserved names such as CON,\n"
 		L"and names with a trailing dot or space, are copied as files.\n"
 		L"The sources and the destination are read first. Then the files are copied.\n"
@@ -4198,7 +4247,7 @@ done:
 	if (copy_running) {
 		InterlockedExchange(&g_stop, 1);
 		pool_join(&workers, &queue);
-		/* Stop leaves destinations as they are; do not stamp. */
+		/* Incomplete files are already removed; do not stamp after Stop. */
 		if (!user_stopped())
 			stamp_dirs();
 	}

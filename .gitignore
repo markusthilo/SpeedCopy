@@ -1,0 +1,16 @@
+# Executables
+*.exe
+
+# Zip archives
+*.zip
+
+# Build files and folders
+build/
+*.o
+*.obj
+*.a
+*.res
+
+# Editor / agent folders
+.claude/
+.cursor/
